@@ -5,8 +5,8 @@ defmodule PromptOnSDK.Client.Req do
   * Bearer auth (`api_key`), `Accept: application/json`, `retry: false`, timeout from
     `config.http[:receive_timeout]` (default 5 seconds). The
     remaining keys of `config.http` (including `plug:`) are passed to Req as they are.
-  * Runtime prompt resolution uses `GET /prompts/:key?environment=<slug>`, sends per-prompt
-    `If-None-Match`, and does **not decode the body**
+  * Runtime prompt resolution uses `GET /prompts/:key?environment=<slug>&contract=<n>`, sends
+    per-contract `If-None-Match`, and does **not decode the body**
     (`decode_body: false`): the ETag is a hash of the body bytes, so the raw body is stored in the
     SDK cache unchanged. `fetch_prompts/3` remains available for explicit bundle export by
     reading the lightweight prompt discovery list.
@@ -20,21 +20,23 @@ defmodule PromptOnSDK.Client.Req do
 
   @impl true
   def fetch_prompt(%{} = config, prompt_key, etag, opts \\ []) do
-    get_prompts(config, "/prompts/#{encode_path_segment(prompt_key)}", etag, opts)
+    path = "/prompts/#{encode_path_segment(prompt_key)}"
+    get_prompts(config, path, [contract: Keyword.get(opts, :contract, 1)], etag, opts)
   end
 
   @impl true
   def fetch_prompts(%{} = config, etag, opts \\ []) do
-    get_prompts(config, "/prompts", etag, opts)
+    get_prompts(config, "/prompts", [], etag, opts)
   end
 
-  defp get_prompts(%{} = config, path, etag, opts) do
+  defp get_prompts(%{} = config, path, query, etag, opts) do
     headers = if etag, do: [{"if-none-match", etag}], else: []
 
     req_opts =
       [
         url: path,
-        params: [environment: Map.get(config, :environment) || Config.default_environment()],
+        params:
+          [environment: Map.get(config, :environment) || Config.default_environment()] ++ query,
         headers: headers,
         decode_body: false
       ]

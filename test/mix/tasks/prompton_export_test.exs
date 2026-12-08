@@ -20,7 +20,7 @@ defmodule Mix.Tasks.Prompton.ExportTest do
        %{status: 200, body: Jason.encode!(list), etag: ~s("index"), last_modified: "ignored"}}
     end)
 
-    FakeClient.set(:fetch_prompt, fn key, nil, [receive_timeout: 15_000] ->
+    FakeClient.set(:fetch_prompt, fn key, nil, [receive_timeout: 15_000, contract: 1] ->
       {:ok, %{status: 200, body: detail(key)}}
     end)
 
@@ -70,6 +70,7 @@ defmodule Mix.Tasks.Prompton.ExportTest do
              "environment" => "production",
              "prompts" => %{},
              "deployments" => %{},
+             "contracts" => %{},
              "prompt_versions" => %{},
              "models" => %{}
            }
@@ -128,7 +129,7 @@ defmodule Mix.Tasks.Prompton.ExportTest do
        %{status: 200, body: prompt_list([{"support_reply", "chat"}, {"support_reply", "chat"}])}}
     end)
 
-    assert_raise Mix.Error, ~r/duplicate_key/, fn ->
+    assert_raise Mix.Error, ~r/duplicate_contract/, fn ->
       Export.run(["--out", out, "--base-url", "http://x/api/v1", "--api-key", "ptn_production_k"])
     end
 

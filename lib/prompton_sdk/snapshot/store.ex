@@ -4,8 +4,12 @@ defmodule PromptOnSDK.Snapshot.Store do
   alias PromptOnSDK.PromptDocument
 
   @key {PromptOnSDK, :snapshot}
+  @ref_pattern ~r/\A(.+)@c([1-9][0-9]*)\z/s
 
   @type source :: :remote | :disk | :bundle | :manual
+
+  @typedoc "One application contract of one prompt: the unit that is fetched and cached."
+  @type ref :: {String.t(), pos_integer()}
 
   @type entry :: %{
           data: PromptDocument.t(),
@@ -16,9 +20,9 @@ defmodule PromptOnSDK.Snapshot.Store do
           stale_since: DateTime.t() | nil,
           environment: String.t() | nil,
           body: binary() | nil,
-          prompt_meta: %{String.t() => map()},
-          prompt_docs: %{String.t() => PromptDocument.t()},
-          prompt_bodies: %{String.t() => binary()}
+          prompt_meta: %{ref() => map()},
+          prompt_docs: %{ref() => PromptDocument.t()},
+          prompt_bodies: %{ref() => binary()}
         }
 
   @doc "The current snapshot entry. `nil` when there is none."
@@ -45,27 +49,35 @@ defmodule PromptOnSDK.Snapshot.Store do
       stale_since: Keyword.get(opts, :stale_since),
       environment: data.environment,
       body: Keyword.get(opts, :body),
-      prompt_meta: Keyword.get(opts, :prompt_meta) || prompt_meta(data, source, opts),
-      prompt_docs: Keyword.get(opts, :prompt_docs) || prompt_docs(data),
+      prompt_meta: Keyword.get(opts, :prompt_meta) || default_meta(data, source, opts),
+      prompt_docs: Keyword.get(opts, :prompt_docs) || default_docs(data),
       prompt_bodies: Keyword.get(opts, :prompt_bodies) || %{}
     }
   end
 
-  @doc "The immutable document view to use for resolving one prompt key."
-  @spec prompt_document(entry(), String.t() | atom()) :: PromptDocument.t()
-  def prompt_document(entry, key) when is_atom(key),
-    do: prompt_document(entry, Atom.to_string(key))
+  @doc "The sidecar spelling of a ref: `<prompt key>@c<contract>`."
+  @spec encode_ref(ref()) :: String.t()
+  def encode_ref({key, contract}), do: "#{key}@c#{contract}"
 
-  def prompt_document(entry, key) do
-    Map.get(entry[:prompt_docs] || %{}, key, entry.data)
+  @doc "Reads a sidecar key. A bare prompt key (older sidecars) is contract 1."
+  @spec decode_ref(String.t()) :: ref()
+  def decode_ref(string) when is_binary(string) do
+    case Regex.run(@ref_pattern, string) do
+      [_, key, contract] -> {key, String.to_integer(contract)}
+      nil -> {string, 1}
+    end
   end
 
-  @doc "Metadata for one prompt key, falling back to the entry-wide metadata."
-  @spec prompt_meta(entry(), String.t() | atom()) :: map()
-  def prompt_meta(entry, key) when is_atom(key), do: prompt_meta(entry, Atom.to_string(key))
+  @doc "The immutable document view to use for resolving one prompt contract."
+  @spec prompt_document(entry(), String.t() | atom(), pos_integer()) :: PromptDocument.t()
+  def prompt_document(entry, key, contract \\ 1) do
+    Map.get(entry[:prompt_docs] || %{}, {to_string(key), contract}, entry.data)
+  end
 
-  def prompt_meta(entry, key) do
-    Map.get(entry[:prompt_meta] || %{}, key, %{
+  @doc "Metadata for one prompt contract, falling back to the entry-wide metadata."
+  @spec prompt_meta(entry(), String.t() | atom(), pos_integer()) :: map()
+  def prompt_meta(entry, key, contract \\ 1) do
+    Map.get(entry[:prompt_meta] || %{}, {to_string(key), contract}, %{
       etag: entry.etag,
       last_modified: entry.last_modified,
       source: entry.source,
@@ -74,22 +86,22 @@ defmodule PromptOnSDK.Snapshot.Store do
     })
   end
 
-  @doc "Stores per-prompt metadata on an existing entry."
-  @spec put_prompt_meta(entry(), String.t(), map()) :: entry()
-  def put_prompt_meta(entry, key, meta) when is_binary(key) and is_map(meta) do
-    %{entry | prompt_meta: Map.put(entry[:prompt_meta] || %{}, key, meta)}
+  @doc "Stores per-contract metadata on an existing entry."
+  @spec put_prompt_meta(entry(), ref(), map()) :: entry()
+  def put_prompt_meta(entry, {_key, _contract} = ref, meta) when is_map(meta) do
+    %{entry | prompt_meta: Map.put(entry[:prompt_meta] || %{}, ref, meta)}
   end
 
-  @doc "Stores the immutable document view for one prompt key."
-  @spec put_prompt_document(entry(), String.t(), PromptDocument.t()) :: entry()
-  def put_prompt_document(entry, key, %PromptDocument{} = data) when is_binary(key) do
-    %{entry | prompt_docs: Map.put(entry[:prompt_docs] || %{}, key, data)}
+  @doc "Stores the immutable document view for one prompt contract."
+  @spec put_prompt_document(entry(), ref(), PromptDocument.t()) :: entry()
+  def put_prompt_document(entry, {_key, _contract} = ref, %PromptDocument{} = data) do
+    %{entry | prompt_docs: Map.put(entry[:prompt_docs] || %{}, ref, data)}
   end
 
-  @doc "Stores the original response bytes for one prompt key."
-  @spec put_prompt_body(entry(), String.t(), binary()) :: entry()
-  def put_prompt_body(entry, key, body) when is_binary(key) and is_binary(body) do
-    %{entry | prompt_bodies: Map.put(entry[:prompt_bodies] || %{}, key, body)}
+  @doc "Stores the original response bytes for one prompt contract."
+  @spec put_prompt_body(entry(), ref(), binary()) :: entry()
+  def put_prompt_body(entry, {_key, _contract} = ref, body) when is_binary(body) do
+    %{entry | prompt_bodies: Map.put(entry[:prompt_bodies] || %{}, ref, body)}
   end
 
   @doc """
@@ -110,10 +122,11 @@ defmodule PromptOnSDK.Snapshot.Store do
         fetched_at: fetched_at
       ]
 
-      prompt_meta = decode_prompt_meta(meta["prompts"], data, source, base_opts)
       prompt_bodies = decode_prompt_bodies(meta["prompt_bodies"])
       prompt_docs = decode_prompt_docs(meta["prompt_documents"], prompt_bodies, data, env_slug)
       merged_data = merge_prompt_docs_into_base(data, prompt_docs || %{})
+      # From the merged document: a ref cached only in the sidecar keeps its own metadata.
+      prompt_meta = decode_prompt_meta(meta["prompts"], merged_data, source, base_opts)
 
       {:ok,
        new_entry(merged_data, source,
@@ -208,7 +221,7 @@ defmodule PromptOnSDK.Snapshot.Store do
     }
   end
 
-  defp prompt_meta(data, source, opts) do
+  defp default_meta(data, source, opts) do
     fetched_at = Keyword.get(opts, :fetched_at, DateTime.utc_now())
 
     meta = %{
@@ -219,24 +232,31 @@ defmodule PromptOnSDK.Snapshot.Store do
       stale_since: Keyword.get(opts, :stale_since)
     }
 
-    Map.new(data.prompts, fn {key, _prompt} -> {key, meta} end)
+    Map.new(PromptDocument.contract_refs(data), &{&1, meta})
   end
 
-  defp prompt_docs(data) do
-    Map.new(data.prompts, fn {key, _prompt} -> {key, data} end)
+  defp default_docs(data) do
+    Map.new(PromptDocument.contract_refs(data), &{&1, data})
   end
-
-  defp decode_prompt_meta(nil, data, source, opts), do: prompt_meta(data, source, opts)
 
   defp decode_prompt_meta(meta, data, source, opts) when is_map(meta) do
-    fallback = prompt_meta(data, source, opts)
+    meta = by_ref(meta)
 
-    Map.new(fallback, fn {key, default} ->
-      {key, decode_one_prompt_meta(Map.get(meta, key), default, source)}
+    data
+    |> default_meta(source, opts)
+    |> Map.new(fn {ref, default} ->
+      {ref, decode_one_prompt_meta(Map.get(meta, ref), default, source)}
     end)
   end
 
-  defp decode_prompt_meta(_other, data, source, opts), do: prompt_meta(data, source, opts)
+  defp decode_prompt_meta(_other, data, source, opts), do: default_meta(data, source, opts)
+
+  # Sidecar maps keyed by ref. The canonical spelling wins over a bare prompt key.
+  defp by_ref(map) do
+    map
+    |> Enum.sort_by(fn {key, _value} -> Regex.match?(@ref_pattern, key) end)
+    |> Map.new(fn {key, value} -> {decode_ref(key), value} end)
+  end
 
   defp decode_one_prompt_meta(nil, default, _source), do: default
 
@@ -253,8 +273,9 @@ defmodule PromptOnSDK.Snapshot.Store do
   defp decode_one_prompt_meta(_other, default, _source), do: default
 
   defp decode_prompt_bodies(bodies) when is_map(bodies) do
-    Map.new(bodies, fn {key, body} -> {to_string(key), body} end)
-    |> Enum.filter(fn {_key, body} -> is_binary(body) end)
+    bodies
+    |> by_ref()
+    |> Enum.filter(fn {_ref, body} -> is_binary(body) end)
     |> Map.new()
   end
 
@@ -263,13 +284,13 @@ defmodule PromptOnSDK.Snapshot.Store do
   defp decode_prompt_docs(docs, prompt_bodies, base, env_slug) do
     raw_docs =
       prompt_bodies
-      |> Enum.reduce(%{}, fn {key, body}, acc ->
+      |> Enum.reduce(%{}, fn {ref, body}, acc ->
         case Jason.decode(body) do
-          {:ok, raw} when is_map(raw) -> Map.put(acc, key, raw)
+          {:ok, raw} when is_map(raw) -> Map.put(acc, ref, raw)
           _ -> acc
         end
       end)
-      |> Map.merge(if(is_map(docs), do: docs, else: %{}))
+      |> Map.merge(if(is_map(docs), do: by_ref(docs), else: %{}))
 
     raw_docs
     |> Enum.reduce(%{}, &decode_prompt_doc(&1, &2, base, env_slug))
@@ -279,42 +300,32 @@ defmodule PromptOnSDK.Snapshot.Store do
     end
   end
 
-  defp decode_prompt_doc({key, raw}, acc, base, env_slug) do
+  defp decode_prompt_doc({ref, raw}, acc, base, env_slug) do
     case PromptDocument.decode(raw) do
-      {:ok, data, _warnings} -> put_scoped_prompt_doc(acc, key, data, base, env_slug)
+      {:ok, data, _warnings} -> put_scoped_prompt_doc(acc, ref, data, base, env_slug)
       {:error, _reason} -> acc
     end
   end
 
-  defp put_scoped_prompt_doc(acc, key, data, base, env_slug) do
-    if valid_prompt_document_scope?(key, data, base, env_slug) do
-      Map.put(acc, key, data)
+  defp put_scoped_prompt_doc(acc, ref, data, base, env_slug) do
+    if valid_prompt_document_scope?(ref, data, base, env_slug) do
+      Map.put(acc, ref, data)
     else
       acc
     end
   end
 
-  defp valid_prompt_document_scope?(key, data, base, env_slug) do
+  defp valid_prompt_document_scope?({key, contract}, data, base, env_slug) do
     expected_environment = env_slug || base.environment
 
     data.environment == expected_environment and
       data.project == base.project and
-      Map.has_key?(data.prompts, key) and
-      Map.has_key?(data.deployments, key)
+      not is_nil(PromptDocument.deployment(data, key, contract))
   end
 
   defp merge_prompt_docs_into_base(%PromptDocument{} = base, prompt_docs) do
-    Enum.reduce(prompt_docs, base, fn {key, data}, %PromptDocument{} = acc ->
-      %PromptDocument{
-        acc
-        | schema_version: data.schema_version,
-          project: data.project || acc.project,
-          environment: data.environment || acc.environment,
-          prompts: Map.put(acc.prompts, key, Map.fetch!(data.prompts, key)),
-          deployments: Map.put(acc.deployments, key, Map.fetch!(data.deployments, key)),
-          prompt_versions: Map.merge(acc.prompt_versions, data.prompt_versions),
-          models: Map.merge(acc.models, data.models)
-      }
+    Enum.reduce(prompt_docs, base, fn {{key, contract}, data}, acc ->
+      PromptDocument.merge(acc, data, key, contract)
     end)
   end
 

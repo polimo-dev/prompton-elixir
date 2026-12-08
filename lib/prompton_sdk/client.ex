@@ -11,7 +11,9 @@ defmodule PromptOnSDK.Client do
     `{:ok, %{status: 200, body: binary | map, etag, last_modified}}` |
     `{:ok, %{status: 304}}` | `{:ok, %{status: other, body: term}}` | `{:error, term}`.
     `body` is the **raw bytes** (written to the disk cache as is); if a map is returned, the SDK
-    re-serializes it. `opts[:receive_timeout]` is the timeout for this request only.
+    re-serializes it. `opts[:contract]` is the application contract to fetch (default `1`); the
+    SDK rejects a response for any other contract. `opts[:receive_timeout]` is the timeout for this
+    request only.
   * `fetch_prompts/3`: fetches the lightweight prompt discovery list used by explicit
     export/bundle tooling. Runtime prompt resolution does not fall back to it.
   * `post_logs/2`, `post_feedback/2`, `post_events/2`:

@@ -3,7 +3,7 @@ defmodule PromptOnSDK.Resolver do
 
   alias PromptOnSDK.{Params, PromptDocument, Resolution}
 
-  @type error :: :unknown_prompt | :unresolved | :unknown_template
+  @type error :: :unknown_prompt | :unresolved | :unknown_template | :invalid_contract
 
   @default_template "default"
 
@@ -12,21 +12,35 @@ defmodule PromptOnSDK.Resolver do
   def default_template, do: @default_template
 
   @doc false
-  @spec resolve(PromptDocument.t(), String.t() | atom(), keyword()) ::
-          {:ok, Resolution.t()} | {:error, error()}
-  def resolve(%PromptDocument{} = snapshot, prompt_key, opts \\ []) do
-    with {:ok, prompt} <- fetch_prompt(snapshot, to_key(prompt_key)),
-         {:ok, deployment} <- fetch_deployment(prompt),
-         {:ok, prompt_name, version_id} <- pick_prompt(prompt, deployment, opts[:template]) do
-      {:ok, build_resolution(snapshot, prompt, deployment, prompt_name, version_id, opts)}
+  # The `contract:` option, 1 when omitted. `opts` may also be a map, as `template:` allows.
+  @spec contract(keyword() | map()) :: {:ok, pos_integer()} | {:error, :invalid_contract}
+  def contract(opts) do
+    case Access.fetch(opts, :contract) do
+      :error -> {:ok, 1}
+      {:ok, contract} when is_integer(contract) and contract > 0 -> {:ok, contract}
+      {:ok, _other} -> {:error, :invalid_contract}
     end
   end
 
   @doc false
-  @spec template_names(PromptDocument.t(), String.t() | atom()) ::
-          {:ok, [String.t()]} | {:error, :unknown_prompt}
-  def template_names(%PromptDocument{} = snapshot, prompt_key) do
-    with {:ok, prompt} <- fetch_prompt(snapshot, to_key(prompt_key)) do
+  @spec resolve(PromptDocument.t(), String.t() | atom(), keyword()) ::
+          {:ok, Resolution.t()} | {:error, error()}
+  def resolve(%PromptDocument{} = snapshot, prompt_key, opts \\ []) do
+    with {:ok, contract} <- contract(opts),
+         {:ok, prompt} <- fetch_prompt(snapshot, to_key(prompt_key), contract),
+         {:ok, deployment} <- fetch_deployment(prompt),
+         {:ok, prompt_name, version_id} <- pick_prompt(prompt, deployment, opts[:template]) do
+      resolution = build_resolution(snapshot, prompt, deployment, prompt_name, version_id, opts)
+      {:ok, %{resolution | contract: contract}}
+    end
+  end
+
+  @doc false
+  @spec template_names(PromptDocument.t(), String.t() | atom(), keyword()) ::
+          {:ok, [String.t()]} | {:error, :unknown_prompt | :invalid_contract}
+  def template_names(%PromptDocument{} = snapshot, prompt_key, opts \\ []) do
+    with {:ok, contract} <- contract(opts),
+         {:ok, prompt} <- fetch_prompt(snapshot, to_key(prompt_key), contract) do
       case Map.get(prompt, :deployment) do
         %{template_pins: pins} when is_map(pins) -> {:ok, pins |> Map.keys() |> Enum.sort()}
         _ -> {:ok, []}
@@ -36,10 +50,10 @@ defmodule PromptOnSDK.Resolver do
 
   # ---------------------------------------------------------------------------
 
-  defp fetch_prompt(snapshot, key) do
-    case Map.fetch(snapshot.prompts, key) do
-      {:ok, prompt} -> {:ok, prompt}
-      :error -> {:error, :unknown_prompt}
+  defp fetch_prompt(snapshot, key, contract) do
+    case PromptDocument.prompt(snapshot, key, contract) do
+      nil -> {:error, :unknown_prompt}
+      prompt -> {:ok, prompt}
     end
   end
 

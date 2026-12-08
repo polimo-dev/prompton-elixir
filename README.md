@@ -5,24 +5,24 @@ call the LLM **yourself**, and record a monitoring log. Thin by design (§7.1): 
 request path, so an outage costs you nothing but fresher config.
 
 ```
-prompt(key) ──▶ %Prompt{key, kind, model, params, deployment, template, …}
+prompt(key, contract: n) ──▶ %Prompt{key, contract, kind, model, params, deployment, template, …}
 request(prompt, vars) ─▶ %{api, method: :post, path, body}
 track(prompt, meta, fn -> call the provider end) ─▶ log recorded asynchronously
 ```
 
 ## Installation
 
-Install the v0.8.0 GitHub source release:
+Install the v0.9.0 GitHub source release:
 
 ```elixir
 def deps do
-  [{:prompton_sdk, git: "https://github.com/polimo-dev/prompton-elixir.git", tag: "v0.8.0"}]
+  [{:prompton_sdk, git: "https://github.com/polimo-dev/prompton-elixir.git", tag: "v0.9.0"}]
 end
 ```
 
 ## Prepared provider requests
 
-SDK 0.8 reads schema v1 prompt detail responses and exported bundles, then returns the deployed API, origin-relative path and rendered
+SDK 0.9 reads schema v1 prompt detail responses and exported bundles, then returns the deployed API, origin-relative path and rendered
 body. Your app supplies the provider origin and credentials and sends the HTTP request:
 
 ```elixir
@@ -111,6 +111,41 @@ end)
 `Result.from_decisions/1` returns `{:ok, result}` or `{:error, :invalid_decisions_response}` and keeps
 the full typed answers, probabilities, usage and raw response. Chat adapters remain available.
 
+## Application contracts
+
+A prompt key can serve several application contracts at the same time. Each contract has its own live
+deployment, `kind`, `variables`, prompt version, model and ETag, so you can change what your code must
+send (a new variable, a different output shape) without breaking releases that are still running.
+State the contract your code is written for; omitting it means contract `1`:
+
+```elixir
+# A release written for contract 1
+{:ok, v1} = PromptOnSDK.prompt("support_reply")
+{:ok, request} = PromptOnSDK.request(v1, %{question: question})
+
+# A release written for contract 2, which also needs the customer's plan
+{:ok, v2} = PromptOnSDK.prompt("support_reply", contract: 2)
+{:ok, request} = PromptOnSDK.request(v2, %{question: question, plan: "pro"})
+v2.contract
+#=> 2
+```
+
+`contract:` is also accepted by `template_names/2` and `refresh_prompt_document/2`. Keep the number
+next to the code that builds the variables, not in runtime configuration.
+
+| Case | Result |
+|---|---|
+| `contract:` is not a positive integer | `{:error, :invalid_contract}` |
+| The key is known but that contract is not deployed | `{:error, :unresolved}` |
+| Nothing at all is cached and the fetch failed | `{:error, :not_ready}` |
+
+One contract is never served in place of another. Each `{key, contract}` has its own freshness window,
+attempt gate, in-flight request, ETag and disk cache entry, and a response whose `deployment.contract`
+differs from the requested one is rejected. A custom `PromptOnSDK.Client` must request
+`opts[:contract]` in `fetch_prompt/4`.
+
+Monitoring logs are unchanged: `deployment_revision` identifies what served the call.
+
 ## Configuration
 
 ```elixir
@@ -131,7 +166,7 @@ config :prompton_sdk,
 | key | default | notes |
 |---|---|---|
 | `api_key` | `nil` | `ptn_<project_slug>_…`; without it no remote calls are made |
-| `environment` | `"production"` | sent as `GET /prompts/:key?environment=…` and used as the disk/bundle guard |
+| `environment` | `"production"` | sent as `GET /prompts/:key?environment=…&contract=…` and used as the disk/bundle guard |
 | `base_url` | `nil` | trailing `/` trimmed |
 | `poll_interval` | 10 s | retained for compatibility; runtime prompt config freshness and attempt gates are fixed at 10 s |
 | `disk_cache` | `nil` | atomic tmp→rename; sidecar `<path>.meta.json` holds ETag / Last-Modified |
@@ -160,12 +195,13 @@ Options given here override the application env (`{PromptOnSDK, mode: :offline}`
 ```
 boot:      init loads disk cache, then bundle (synchronously, if present, valid and same environment)
 idle:      no remote fetch and no polling timer
-prompt(k): if k has a remotely validated value younger than 10 s, use it
-           otherwise, if no attempt for k started in the last 10 s, fetch
-           GET /prompts/:k?environment=<slug> with k's If-None-Match
-success:   200 swaps only k's cached config; 304 marks k fresh only when a value already exists
+prompt(k, contract: c):
+           if (k, c) has a remotely validated value younger than 10 s, use it
+           otherwise, if no attempt for (k, c) started in the last 10 s, fetch
+           GET /prompts/:k?environment=<slug>&contract=<c> with that pair's If-None-Match
+success:   200 swaps only (k, c); 304 marks it fresh only when a value already exists
 failure:   after 1 s total, transport/HTTP/decode/scope errors keep the last valid value, even expired
-cold fail: if no disk/bundle/remote value for k exists, prompt returns the normal unresolved state
+cold fail: if no disk/bundle/remote value for (k, c) exists, prompt returns an error
 ```
 
 The disk cache and bundle are refused with a warning when their `environment` differs from the configured
@@ -173,10 +209,10 @@ The disk cache and bundle are refused with a warning when their `environment` di
 `%{etag, last_modified, source, fetched_at, stale?, age_seconds}` for the loaded document. A remote
 failure marks only the requested prompt stale and never deletes the last valid value.
 
-Concurrent callers for the same prompt key share one in-flight fetch and its original 1-second
-deadline. Different prompt keys start independent fetches, so a slow `support_reply` config lookup
+Concurrent callers for the same prompt key and contract share one in-flight fetch and its original
+1-second deadline. Different keys or contracts start independent fetches, so a slow `support_reply` config lookup
 does not block `summary` from resolving. `PromptOnSDK.refresh_prompt_document(key)` runs the same
-manual per-key refresh path and obeys the same 10-second attempt gate. The no-arg
+manual per-contract refresh path (`contract:`, default `1`) and obeys the same 10-second attempt gate. The no-arg
 `PromptOnSDK.refresh_prompt_document/0` reloads local files in offline mode and does not perform a
 runtime bulk fetch in live mode. Use `mix prompton.export` when you explicitly want a full bundle.
 
@@ -226,6 +262,7 @@ defmodule MyApp.Workers.SupportReply do
       {:error, :unknown_prompt} -> {:cancel, :unknown_prompt}
       {:error, :unknown_template} -> {:cancel, :unknown_template}
       {:error, :unresolved} -> {:error, :unresolved}
+      {:error, :invalid_contract} -> {:cancel, :invalid_contract}
       {:error, {:missing_variable, name}} -> {:cancel, {:missing_variable, name}}
     end
   end
@@ -279,7 +316,7 @@ any JSON value, including `null`, arrays, or scalars. `completeness`, when prese
 The SDK never calls customer tools or infers tool attempts from model `tool_calls`; pass actual app
 tool attempts/results from your own execution path.
 
-Other entry points: `PromptOnSDK.template_names/1` (which template names the live deployment pins),
+Other entry points: `PromptOnSDK.template_names/2` (which template names the live deployment pins),
 `PromptOnSDK.log_id/0` (pre-issued UUIDv7 for later scoring), `PromptOnSDK.log/1` (manual, e.g. after
 streaming), `PromptOnSDK.feedback/1` (`%{log_id, kind, value, …}`),
 `PromptOnSDK.Result.from_openai/1`, `PromptOnSDK.Result.from_anthropic/1`, and
@@ -291,6 +328,12 @@ The SDK reads **schema v1** prompt documents. Runtime fetches use the singular `
 detail shape; exported bundles aggregate those same details into keyed maps. The lightweight
 `GET /prompts` response is a discovery list and is not loadable configuration.
 
+Aggregate documents carry every contract under `contracts[key]["<n>"] = {prompt, deployment}`.
+`prompts[key]` and `deployments[key]` repeat the lowest contract of the key (contract 1 when it is
+live). A deployment without a `contract` field is contract 1. In code, use
+`PromptOnSDK.PromptDocument.prompt(document, key, contract)` and
+`PromptOnSDK.PromptDocument.deployment(document, key, contract)`.
+
 A deployment revision no longer routes: no rules, no conditions, no targets, no weights, no A/B,
 no context dimensions. One revision is **one model** plus **one pinned prompt version**:
 
@@ -298,6 +341,7 @@ no context dimensions. One revision is **one model** plus **one pinned prompt ve
 "deployments": {
   "support_reply": {
     "revision": "v2026.09.30-7",
+    "contract": 1,
     "provider": "openrouter",
     "model": "openai/gpt-4o-mini",
     "prompt_version": 3,
@@ -307,7 +351,7 @@ no context dimensions. One revision is **one model** plus **one pinned prompt ve
 }
 ```
 
-Request-time selection is the prompt key and variables; the deployment pins the default prompt
+Request-time selection is the prompt key, the contract and variables; the deployment pins the default prompt
 version:
 
 ```elixir
@@ -380,6 +424,17 @@ test "records a log" do
 end
 ```
 
+Stub several contracts of one key with `contract:`; each is replaced independently, and the stubbed
+prompt version number equals the contract:
+
+```elixir
+PromptOnSDK.Test.stub("support_reply", model: "openai/gpt-4o-mini",
+  messages: [%{role: "user", content: "{{ question }}"}])
+
+PromptOnSDK.Test.stub("support_reply", contract: 2, model: "openai/gpt-5-mini",
+  messages: [%{role: "user", content: "[{{ plan }}] {{ question }}"}])
+```
+
 `PromptOnSDK.Test.put_prompt_document/1` accepts a full prompt document map, `{:file, path}` or
 a decoded `PromptOnSDK.PromptDocument.t()`.
 In `:test` mode `log/1` sends `{:prompton_log, gen}` (and `feedback/1` `{:prompton_feedback, map}`)
@@ -391,8 +446,8 @@ to the calling process instead of the buffer.
 mix prompton.export --out priv/prompton/prompts.production.json [--base-url URL] [--api-key KEY]
 ```
 
-Fetches the lightweight `GET /prompts` discovery list, fetches each `GET /prompts/:key` detail,
-assembles a schema v1 bundle, and writes the JSON plus `<out>.meta.json` (etag, last_modified,
+Fetches the lightweight `GET /prompts` discovery list, fetches each listed
+`GET /prompts/:key?contract=N` detail, assembles a schema v1 bundle holding every live contract, and writes the JSON plus `<out>.meta.json` (etag, last_modified,
 environment, exported_at). Run it in CI on every build and commit the result; on failure the task
 exits non-zero and leaves the existing file untouched.
 

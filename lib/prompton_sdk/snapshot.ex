@@ -23,32 +23,29 @@ defmodule PromptOnSDK.Snapshot do
   end
 
   @doc false
-  @spec ensure_prompt(String.t() | atom(), timeout()) :: :ok | {:error, term()}
-  def ensure_prompt(prompt_key, timeout \\ @fetch_budget_ms + 250) do
-    GenServer.call(__MODULE__, {:ensure_prompt, to_key(prompt_key)}, timeout)
+  # Freshness, the attempt gate, in-flight sharing and ETags are all per `{prompt_key, contract}`.
+  @spec ensure_prompt(String.t() | atom(), pos_integer(), timeout()) :: :ok | {:error, term()}
+  def ensure_prompt(prompt_key, contract \\ 1, timeout \\ @fetch_budget_ms + 250) do
+    GenServer.call(__MODULE__, {:ensure_prompt, to_key(prompt_key), contract}, timeout)
   catch
     :exit, {:noproc, _} -> :ok
     :exit, {:timeout, _} -> :ok
   end
 
   @doc """
-  Manual refresh for currently known prompt keys. It follows the same per-key demand fetch gate.
+  Manual refresh; remote refreshes are demand-only (`ensure_prompt/3`).
   """
   @spec refresh_prompt_document() :: :ok | {:error, term()}
   def refresh_prompt_document do
     refresh_prompt_document(15_000)
   end
 
-  @spec refresh_prompt_document(timeout() | String.t() | atom()) :: :ok | {:error, term()}
-  def refresh_prompt_document(timeout) when is_integer(timeout) do
+  @spec refresh_prompt_document(timeout()) :: :ok | {:error, term()}
+  def refresh_prompt_document(timeout) do
     GenServer.call(__MODULE__, :refresh, timeout)
   catch
     :exit, {:noproc, _} -> {:error, :not_started}
     :exit, {:timeout, _} -> {:error, :timeout}
-  end
-
-  def refresh_prompt_document(prompt_key) do
-    ensure_prompt(prompt_key)
   end
 
   @doc "`PromptOnSDK.prompt_document_info/0`."
@@ -88,8 +85,8 @@ defmodule PromptOnSDK.Snapshot do
   end
 
   @impl true
-  def handle_call({:ensure_prompt, key}, from, state) do
-    ensure_prompt_call(key, from, state)
+  def handle_call({:ensure_prompt, key, contract}, from, state) do
+    ensure_prompt_call(key && {key, contract}, from, state)
   end
 
   def handle_call(:refresh, _from, %{config: %{mode: :test}} = state), do: {:reply, :ok, state}
@@ -110,13 +107,13 @@ defmodule PromptOnSDK.Snapshot do
   end
 
   @impl true
-  def handle_info({:fetch_timeout, key, ref}, state) do
-    case Map.pop(state.inflight, key) do
+  def handle_info({:fetch_timeout, ref_key, ref}, state) do
+    case Map.pop(state.inflight, ref_key) do
       {%{ref: ^ref} = flight, inflight} ->
         Process.demonitor(flight.monitor, [:flush])
         Process.exit(flight.pid, :kill)
-        reply_all(flight.callers, fallback_result(key))
-        state = mark_failure(key, :timeout, %{state | inflight: inflight})
+        reply_all(flight.callers, fallback_result(ref_key))
+        state = mark_failure(ref_key, :timeout, %{state | inflight: inflight})
         {:noreply, state}
 
       _ ->
@@ -124,8 +121,8 @@ defmodule PromptOnSDK.Snapshot do
     end
   end
 
-  def handle_info({:fetch_result, key, ref, result}, state) do
-    case Map.pop(state.inflight, key) do
+  def handle_info({:fetch_result, ref_key, ref, result}, state) do
+    case Map.pop(state.inflight, ref_key) do
       {%{ref: ^ref} = flight, inflight} ->
         Process.cancel_timer(flight.timer)
         Process.demonitor(flight.monitor, [:flush])
@@ -133,9 +130,11 @@ defmodule PromptOnSDK.Snapshot do
         {reply, state} =
           if now_ms() > flight.deadline_ms do
             Process.exit(flight.pid, :kill)
-            {fallback_result(key), mark_failure(key, :timeout, %{state | inflight: inflight})}
+
+            {fallback_result(ref_key),
+             mark_failure(ref_key, :timeout, %{state | inflight: inflight})}
           else
-            apply_fetch_result(key, flight, result, %{state | inflight: inflight})
+            apply_fetch_result(ref_key, flight, result, %{state | inflight: inflight})
           end
 
         reply_all(flight.callers, reply)
@@ -207,39 +206,39 @@ defmodule PromptOnSDK.Snapshot do
 
   defp ensure_prompt_call(_key, _from, %{remote?: false} = state), do: {:reply, :ok, state}
 
-  defp ensure_prompt_call(key, from, state) do
-    state = maybe_start_fetch(key, from, state)
-    if Map.has_key?(state.inflight, key), do: {:noreply, state}, else: {:reply, :ok, state}
+  defp ensure_prompt_call(ref_key, from, state) do
+    state = maybe_start_fetch(ref_key, from, state)
+    if Map.has_key?(state.inflight, ref_key), do: {:noreply, state}, else: {:reply, :ok, state}
   end
 
-  defp maybe_start_fetch(key, from, state) do
+  defp maybe_start_fetch(ref_key, from, state) do
     now = now_ms()
-    cache = key_cache(key, state)
+    cache = key_cache(ref_key, state)
 
     cond do
       fresh?(cache, now) ->
         state
 
-      flight = Map.get(state.inflight, key) ->
+      flight = Map.get(state.inflight, ref_key) ->
         callers = if from, do: [from | flight.callers], else: flight.callers
         flight = %{flight | callers: callers}
-        %{state | inflight: Map.put(state.inflight, key, flight)}
+        %{state | inflight: Map.put(state.inflight, ref_key, flight)}
 
       attempt_gated?(cache, now) ->
         state
 
       true ->
-        case start_fetch(key, from, state) do
+        case start_fetch(ref_key, from, state) do
           {:started, state} -> state
           {:skip, state} -> state
         end
     end
   end
 
-  defp start_fetch(key, caller, state) do
+  defp start_fetch(ref_key, caller, state) do
     now = now_ms()
-    cache = key_cache(key, state) |> Map.put(:last_attempt_ms, now)
-    state = put_key_cache(state, key, cache)
+    cache = key_cache(ref_key, state) |> Map.put(:last_attempt_ms, now)
+    state = put_key_cache(state, ref_key, cache)
     ref = make_ref()
     parent = self()
     config = state.config
@@ -247,29 +246,34 @@ defmodule PromptOnSDK.Snapshot do
 
     {:ok, pid} =
       Task.Supervisor.start_child(PromptOnSDK.TaskSupervisor, fn ->
-        result = fetch_key(config, key, etag)
-        send(parent, {:fetch_result, key, ref, result})
+        result = fetch_key(config, ref_key, etag)
+        send(parent, {:fetch_result, ref_key, ref, result})
       end)
 
     flight = %{
       ref: ref,
       pid: pid,
       monitor: Process.monitor(pid),
-      timer: Process.send_after(self(), {:fetch_timeout, key, ref}, @fetch_budget_ms),
+      timer: Process.send_after(self(), {:fetch_timeout, ref_key, ref}, @fetch_budget_ms),
       started_ms: now,
       deadline_ms: now + @fetch_budget_ms,
       callers: if(caller, do: [caller], else: [])
     }
 
-    {:started, %{state | inflight: Map.put(state.inflight, key, flight)}}
+    {:started, %{state | inflight: Map.put(state.inflight, ref_key, flight)}}
   rescue
     reason ->
-      state = mark_failure(key, {:task_start_failed, reason}, state)
+      state = mark_failure(ref_key, {:task_start_failed, reason}, state)
       {:skip, state}
   end
 
-  defp fetch_key(config, key, etag) do
-    opts = [receive_timeout: @fetch_budget_ms, retry: false, prompt_key: key]
+  defp fetch_key(config, {key, contract}, etag) do
+    opts = [
+      receive_timeout: @fetch_budget_ms,
+      retry: false,
+      prompt_key: key,
+      contract: contract
+    ]
 
     try do
       if client_exported?(config.client, :fetch_prompt, 4) do
@@ -284,49 +288,47 @@ defmodule PromptOnSDK.Snapshot do
     end
   end
 
-  defp apply_fetch_result(key, flight, {:ok, %{status: 200} = resp}, state) do
+  defp apply_fetch_result(ref_key, flight, {:ok, %{status: 200} = resp}, state) do
     with {:ok, data, warnings} <- decode_body(resp.body),
-         :ok <- validate_remote(key, data, Store.get(), state.config),
+         :ok <- validate_remote(ref_key, data, Store.get(), state.config),
          :ok <- validate_deadline(flight) do
       warn_decode(warnings)
-      install_remote(key, resp, data, state)
+      install_remote(ref_key, resp, data, state)
     else
-      {:error, reason} -> fail_fetch(key, reason, state)
+      {:error, reason} -> fail_fetch(ref_key, reason, state)
     end
   end
 
-  defp apply_fetch_result(key, _flight, {:ok, %{status: 304}}, state) do
-    if cached_prompt?(key) do
+  defp apply_fetch_result(ref_key, _flight, {:ok, %{status: 304}}, state) do
+    if cached_prompt?(ref_key) do
       cache =
-        key_cache(key, state)
+        key_cache(ref_key, state)
         |> Map.merge(%{last_success_ms: now_ms(), source: :remote, stale_since: nil})
 
-      entry =
-        Store.get()
-        |> Store.put_prompt_meta(key, prompt_meta_from_cache(cache))
+      entry = Store.put_prompt_meta(Store.get(), ref_key, prompt_meta_from_cache(cache))
 
       Store.put(entry)
-      {:ok, put_key_cache(state, key, cache)}
+      {:ok, put_key_cache(state, ref_key, cache)}
     else
-      fail_fetch(key, :unexpected_304, state)
+      fail_fetch(ref_key, :unexpected_304, state)
     end
   end
 
-  defp apply_fetch_result(key, _flight, {:ok, %{status: status} = resp}, state) do
-    fail_fetch(key, {:http, status, Map.get(resp, :body)}, state)
+  defp apply_fetch_result(ref_key, _flight, {:ok, %{status: status} = resp}, state) do
+    fail_fetch(ref_key, {:http, status, Map.get(resp, :body)}, state)
   end
 
-  defp apply_fetch_result(key, _flight, {:error, reason}, state),
-    do: fail_fetch(key, reason, state)
+  defp apply_fetch_result(ref_key, _flight, {:error, reason}, state),
+    do: fail_fetch(ref_key, reason, state)
 
-  defp install_remote(key, resp, data, state) do
+  defp install_remote({key, contract} = ref_key, resp, data, state) do
     now = DateTime.utc_now()
     now_ms = now_ms()
     current = Store.get()
-    merged = merge_data(current && current.data, data, key)
+    merged = if current, do: PromptDocument.merge(current.data, data, key, contract), else: data
 
     cache =
-      key_cache(key, state)
+      key_cache(ref_key, state)
       |> Map.merge(%{
         etag: Map.get(resp, :etag),
         last_modified: Map.get(resp, :last_modified),
@@ -346,9 +348,9 @@ defmodule PromptOnSDK.Snapshot do
       |> merge_prompt_meta(current)
       |> merge_prompt_docs(current)
       |> merge_prompt_bodies(current)
-      |> Store.put_prompt_document(key, data)
-      |> Store.put_prompt_body(key, response_body(resp.body))
-      |> Store.put_prompt_meta(key, prompt_meta_from_cache(cache))
+      |> Store.put_prompt_document(ref_key, data)
+      |> Store.put_prompt_body(ref_key, response_body(resp.body))
+      |> Store.put_prompt_meta(ref_key, prompt_meta_from_cache(cache))
 
     Store.put(entry)
     persist_disk(state, entry)
@@ -357,51 +359,62 @@ defmodule PromptOnSDK.Snapshot do
       etag: cache.etag,
       source: :remote,
       environment: data.environment,
-      previous_etag: current && get_in(current, [:prompt_meta, key, :etag]),
-      prompt_key: key
+      previous_etag: current && get_in(current, [:prompt_meta, ref_key, :etag]),
+      prompt_key: key,
+      contract: contract
     })
 
     Logger.info(
-      "[PromptOn] prompt #{key} config updated etag=#{cache.etag} env=#{data.environment}"
+      "[PromptOn] prompt #{key} contract #{contract} config updated " <>
+        "etag=#{cache.etag} env=#{data.environment}"
     )
 
-    {:ok, put_key_cache(state, key, cache)}
+    {:ok, put_key_cache(state, ref_key, cache)}
   end
 
-  defp fail_fetch(key, reason, state) do
-    state = mark_failure(key, reason, state)
-    {fallback_result(key), state}
+  defp fail_fetch(ref_key, reason, state) do
+    state = mark_failure(ref_key, reason, state)
+    {fallback_result(ref_key), state}
   end
 
-  defp mark_failure(key, reason, state) do
+  defp mark_failure({key, contract} = ref_key, reason, state) do
     Telemetry.execute(Telemetry.prompt_document_fetch_error(), %{}, %{
       reason: reason,
       attempt: 1,
       next_retry_ms: @attempt_gate_ms,
-      prompt_key: key
+      prompt_key: key,
+      contract: contract
     })
 
-    Logger.warning("[PromptOn] prompt #{key} config fetch failed: #{inspect(reason)}")
+    Logger.warning(
+      "[PromptOn] prompt #{key} contract #{contract} config fetch failed: #{inspect(reason)}"
+    )
 
     Store.get()
-    |> mark_stale_prompt(key, reason)
+    |> mark_stale_prompt(ref_key, reason)
 
     state
   end
 
   defp mark_stale_prompt(nil, _key, _reason), do: :ok
 
-  defp mark_stale_prompt(entry, key, reason) do
-    if Map.has_key?(entry.data.prompts, key) do
+  defp mark_stale_prompt(entry, {key, contract} = ref_key, reason) do
+    if PromptDocument.deployment(entry.data, key, contract) do
       now = DateTime.utc_now()
-      meta = Store.prompt_meta(entry, key)
+      meta = Store.prompt_meta(entry, key, contract)
       meta = if meta[:stale_since], do: meta, else: Map.put(meta, :stale_since, now)
-      Store.put(Store.put_prompt_meta(entry, key, meta))
+      Store.put(Store.put_prompt_meta(entry, ref_key, meta))
 
       Telemetry.execute(
         Telemetry.prompt_document_stale(),
         %{age_seconds: Store.age_seconds(entry, now) || 0},
-        %{source: meta.source, reason: reason, etag: meta.etag, prompt_key: key}
+        %{
+          source: meta.source,
+          reason: reason,
+          etag: meta.etag,
+          prompt_key: key,
+          contract: contract
+        }
       )
     end
   end
@@ -418,33 +431,30 @@ defmodule PromptOnSDK.Snapshot do
 
   defp attempt_gated?(_cache, _now), do: false
 
-  defp key_cache(key, state) do
-    case Map.fetch(state.cache, key) do
+  defp key_cache(ref_key, state) do
+    case Map.fetch(state.cache, ref_key) do
       {:ok, cache} ->
         cache
 
       :error ->
         case Store.get() do
-          nil ->
-            %{}
-
-          entry ->
-            Store.prompt_meta(entry, key)
-            |> Map.take([:etag, :last_modified, :source, :fetched_at, :stale_since])
+          %{prompt_meta: %{^ref_key => meta}} -> prompt_meta_from_cache(meta)
+          _ -> %{}
         end
     end
   end
 
-  defp put_key_cache(state, key, cache), do: %{state | cache: Map.put(state.cache, key, cache)}
+  defp put_key_cache(state, ref_key, cache),
+    do: %{state | cache: Map.put(state.cache, ref_key, cache)}
 
-  defp cached_prompt?(key) do
+  defp cached_prompt?({key, contract}) do
     case Store.get() do
       nil -> false
-      entry -> Map.has_key?(entry.data.prompts, key)
+      entry -> not is_nil(PromptDocument.deployment(entry.data, key, contract))
     end
   end
 
-  defp validate_remote(key, data, current, config) do
+  defp validate_remote({key, contract}, data, current, config) do
     cond do
       data.environment != config.environment ->
         {:error, {:environment_mismatch, data.environment, config.environment}}
@@ -455,27 +465,19 @@ defmodule PromptOnSDK.Snapshot do
       not Map.has_key?(data.prompts, key) ->
         {:error, {:prompt_mismatch, key}}
 
-      not Map.has_key?(data.deployments, key) ->
-        {:error, {:unresolved, key}}
+      is_nil(PromptDocument.deployment(data, key, contract)) ->
+        {:error, missing_contract(data, key, contract)}
 
       true ->
         :ok
     end
   end
 
-  defp merge_data(nil, data, _key), do: data
-
-  defp merge_data(%PromptDocument{} = current, data, key) do
-    %PromptDocument{
-      current
-      | schema_version: data.schema_version,
-        project: data.project || current.project,
-        environment: data.environment || current.environment,
-        prompts: Map.put(current.prompts, key, Map.fetch!(data.prompts, key)),
-        deployments: Map.put(current.deployments, key, Map.fetch!(data.deployments, key)),
-        prompt_versions: Map.merge(current.prompt_versions, data.prompt_versions),
-        models: Map.merge(current.models, data.models)
-    }
+  defp missing_contract(data, key, contract) do
+    case Map.keys(Map.get(data.contracts, key, %{})) do
+      [] -> {:unresolved, key}
+      served -> {:contract_mismatch, key, contract, Enum.sort(served)}
+    end
   end
 
   defp merge_prompt_meta(entry, nil), do: entry
@@ -548,8 +550,8 @@ defmodule PromptOnSDK.Snapshot do
   end
 
   defp encode_prompt_meta(prompt_meta) do
-    Map.new(prompt_meta || %{}, fn {key, meta} ->
-      {key,
+    Map.new(prompt_meta || %{}, fn {ref_key, meta} ->
+      {Store.encode_ref(ref_key),
        %{
          "etag" => meta[:etag],
          "last_modified" => meta[:last_modified],
@@ -561,7 +563,7 @@ defmodule PromptOnSDK.Snapshot do
   end
 
   defp encode_prompt_bodies(prompt_bodies) do
-    case Map.new(prompt_bodies || %{}, fn {key, body} -> {key, body} end) do
+    case Map.new(prompt_bodies || %{}, fn {ref, body} -> {Store.encode_ref(ref), body} end) do
       bodies when map_size(bodies) == 0 -> nil
       bodies -> bodies
     end
@@ -571,8 +573,8 @@ defmodule PromptOnSDK.Snapshot do
     prompt_bodies = prompt_bodies || %{}
 
     prompt_docs
-    |> Enum.reject(fn {key, _data} -> Map.has_key?(prompt_bodies, key) end)
-    |> Map.new(fn {key, data} -> {key, Store.document_to_map(data)} end)
+    |> Enum.reject(fn {ref, _data} -> Map.has_key?(prompt_bodies, ref) end)
+    |> Map.new(fn {ref, data} -> {Store.encode_ref(ref), Store.document_to_map(data)} end)
     |> case do
       docs when map_size(docs) == 0 -> nil
       docs -> docs

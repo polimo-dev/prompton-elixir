@@ -49,11 +49,22 @@ defmodule PromptOnSDK do
   ## Errors (§7.7)
 
   * `prompt/2`: `{:error, :not_ready}` (no prompt document: remote, disk, and bundle all failed),
-    `{:error, :unknown_prompt}`, `{:error, :unresolved}` (no deployment),
-    `{:error, :unknown_template}` (the deployment has no template with that name)
+    `{:error, :unknown_prompt}`, `{:error, :unresolved}` (no deployment of that contract),
+    `{:error, :unknown_template}` (the deployment has no template with that name),
+    `{:error, :invalid_contract}` (`contract:` is not a positive integer)
   * `messages/3` / `text/3`: `{:error, reason}` where `reason` is `:wrong_kind`,
     `:no_template`, `{:missing_variable, name}`, `{:render, reason}`, or `{:parse, reason}`
   * `log/1`, `feedback/1`: **never raise** (`:ok`).
+
+  ## Application contracts
+
+  A prompt key can serve several application contracts at once, each with its own deployment,
+  variables and kind. Name the one this code is written for with `contract:` (default `1`):
+
+      {:ok, prompt} = PromptOnSDK.prompt("support_reply", contract: 2)
+
+  Each `{prompt key, contract}` is fetched, cached and expired on its own, and one contract is
+  never served in place of another.
 
   ## Rendering and `variables`
 
@@ -111,17 +122,20 @@ defmodule PromptOnSDK do
   # prompt / messages/text / options
 
   @doc """
-  Prompt key -> `%PromptOnSDK.Prompt{}`. `opts`: `template:` (the template name to pick, default
-  `"default"`). In live mode the SDK may first perform a per-prompt demand config fetch, sharing an
-  in-flight fetch with concurrent callers for the same key.
+  Prompt key -> `%PromptOnSDK.Prompt{}`. `opts`: `contract:` (the application contract, a positive
+  integer, default `1`) and `template:` (the template name to pick, default `"default"`). In live
+  mode the SDK may first perform a demand config fetch for that prompt contract, sharing an
+  in-flight fetch with concurrent callers for the same key and contract.
   """
   @spec prompt(String.t() | atom(), keyword()) ::
           {:ok, Prompt.t()}
-          | {:error, :not_ready | :unknown_prompt | :unresolved | :unknown_template}
+          | {:error,
+             :not_ready | :unknown_prompt | :unresolved | :unknown_template | :invalid_contract}
   def prompt(prompt_key, opts \\ []) do
-    with {:ok, r} <- do_resolve(prompt_key, opts) do
+    with {:ok, contract} <- Resolver.contract(opts),
+         {:ok, r} <- do_resolve(prompt_key, contract, opts) do
       template_names =
-        case template_names(prompt_key) do
+        case template_names(prompt_key, contract: contract) do
           {:ok, names} -> names
           {:error, _reason} -> []
         end
@@ -162,21 +176,22 @@ defmodule PromptOnSDK do
   def track(%Prompt{} = prompt, meta \\ [], fun) when is_function(fun, 0),
     do: Prompt.track(prompt, meta, fun)
 
-  defp do_resolve(prompt_key, opts) do
+  defp do_resolve(prompt_key, contract, opts) do
     t0 = System.monotonic_time()
     key = to_key(prompt_key)
 
     result =
-      with :ok <- Snapshot.ensure_prompt(key) do
+      with :ok <- Snapshot.ensure_prompt(key, contract) do
         case Store.get() do
           nil ->
             {:error, :not_ready}
 
           entry ->
-            meta = Store.prompt_meta(entry, key)
-            data = Store.prompt_document(entry, key)
+            meta = Store.prompt_meta(entry, key, contract)
+            data = Store.prompt_document(entry, key, contract)
 
             Resolver.resolve(data, prompt_key,
+              contract: contract,
               template: opts[:template],
               source: meta[:source] || entry.source,
               etag: meta[:etag] || entry.etag
@@ -184,11 +199,11 @@ defmodule PromptOnSDK do
         end
       end
 
-    emit_resolve(prompt_key, result, t0)
+    emit_resolve(prompt_key, contract, result, t0)
     result
   end
 
-  defp emit_resolve(prompt_key, result, t0) do
+  defp emit_resolve(prompt_key, contract, result, t0) do
     meta =
       case result do
         {:ok, r} ->
@@ -213,24 +228,29 @@ defmodule PromptOnSDK do
     PromptOnSDK.Telemetry.execute(
       PromptOnSDK.Telemetry.prompt_stop(),
       %{duration: System.monotonic_time() - t0},
-      Map.put(meta, :prompt_key, to_string(prompt_key))
+      Map.merge(meta, %{prompt_key: to_string(prompt_key), contract: contract})
     )
   end
 
   @doc """
   The **list of template names** (sorted) pinned by this Prompt's live deployment. `{:ok, []}` when
   there is no deployment. This list is exactly the set of values accepted by `prompt/2`'s
-  `template:`.
+  `template:`. `opts`: `contract:` (default `1`).
   """
-  @spec template_names(String.t() | atom()) ::
-          {:ok, [String.t()]} | {:error, :not_ready | :unknown_prompt}
-  def template_names(prompt_key) do
+  @spec template_names(String.t() | atom(), keyword()) ::
+          {:ok, [String.t()]} | {:error, :not_ready | :unknown_prompt | :invalid_contract}
+  def template_names(prompt_key, opts \\ []) do
     key = to_key(prompt_key)
 
-    with :ok <- Snapshot.ensure_prompt(key) do
+    with {:ok, contract} <- Resolver.contract(opts),
+         :ok <- Snapshot.ensure_prompt(key, contract) do
       case Store.get() do
-        nil -> {:error, :not_ready}
-        entry -> Resolver.template_names(Store.prompt_document(entry, key), prompt_key)
+        nil ->
+          {:error, :not_ready}
+
+        entry ->
+          data = Store.prompt_document(entry, key, contract)
+          Resolver.template_names(data, prompt_key, contract: contract)
       end
     end
   end
@@ -599,15 +619,19 @@ defmodule PromptOnSDK do
 
   @doc """
   Synchronous local reload in `:offline`, a no-op in `:test`, and a no-bulk no-op in `:live`.
-  Runtime remote config refreshes are per prompt key; use `refresh_prompt_document/1`.
+  Runtime remote config refreshes are per prompt contract; use `refresh_prompt_document/2`.
   """
   @spec refresh_prompt_document() :: :ok | {:error, term()}
   def refresh_prompt_document, do: Snapshot.refresh_prompt_document()
 
   @doc """
-  Demand-refresh one prompt key, subject to the same 10-second per-key attempt gate and 1-second
-  fetch budget as `prompt/2`.
+  Demand-refresh one prompt contract (`opts`: `contract:`, default `1`), subject to the same
+  10-second attempt gate and 1-second fetch budget as `prompt/2`.
   """
-  @spec refresh_prompt_document(String.t() | atom()) :: :ok | {:error, term()}
-  def refresh_prompt_document(prompt_key), do: Snapshot.refresh_prompt_document(prompt_key)
+  @spec refresh_prompt_document(String.t() | atom(), keyword()) :: :ok | {:error, term()}
+  def refresh_prompt_document(prompt_key, opts \\ []) do
+    with {:ok, contract} <- Resolver.contract(opts) do
+      Snapshot.ensure_prompt(prompt_key, contract)
+    end
+  end
 end

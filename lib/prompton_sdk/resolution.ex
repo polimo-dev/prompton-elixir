@@ -11,6 +11,7 @@ defmodule PromptOnSDK.Resolution do
 
   @type t :: %__MODULE__{
           prompt_key: String.t(),
+          contract: pos_integer(),
           kind: :chat | :decision | :text | :embedding,
           template: String.t() | nil,
           deployment_id: String.t() | nil,
@@ -37,6 +38,7 @@ defmodule PromptOnSDK.Resolution do
         }
 
   defstruct prompt_key: nil,
+            contract: 1,
             kind: nil,
             template: nil,
             deployment_id: nil,

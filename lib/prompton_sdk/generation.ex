@@ -16,6 +16,7 @@ defmodule PromptOnSDK.Generation do
     Telemetry.execute(Telemetry.log_start(), %{system_time: System.system_time()}, %{
       id: id,
       prompt_key: r.prompt_key,
+      contract: r.contract,
       template: r.template,
       deployment_id: r.deployment_id,
       model: r.model,
@@ -42,6 +43,7 @@ defmodule PromptOnSDK.Generation do
         %{
           id: id,
           prompt_key: r.prompt_key,
+          contract: r.contract,
           template: r.template,
           deployment_id: r.deployment_id,
           model: r.model,
@@ -66,6 +68,7 @@ defmodule PromptOnSDK.Generation do
           %{
             id: id,
             prompt_key: r.prompt_key,
+            contract: r.contract,
             template: r.template,
             deployment_id: r.deployment_id,
             model: r.model,

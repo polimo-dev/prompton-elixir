@@ -37,7 +37,19 @@ defmodule PromptOnSDK.Test do
   replaces it as a whole. `stub/2` options: `model:` (required, the provider model string),
   `provider:` (default `:openrouter`), `messages:` (chat) or `text_template:` (text), `kind:`
   (default `:chat`; `:embedding` has no prompt), `params:`, `provider_options:`,
-  `payload_policy:`, `environment:`.
+  `payload_policy:`, `variables:`, `contract:` (default `1`), `environment:`.
+
+  ## Several contracts of one prompt
+
+  Each `contract:` is stubbed on its own; the stubbed prompt version number equals the contract.
+
+      PromptOnSDK.Test.stub("support_reply", model: "openai/gpt-4o-mini",
+        messages: [%{role: "user", content: "{{ question }}"}])
+      PromptOnSDK.Test.stub("support_reply", contract: 2, model: "openai/gpt-5-mini",
+        messages: [%{role: "user", content: "{{ ticket }}"}])
+
+      {:ok, v1} = PromptOnSDK.prompt("support_reply")
+      {:ok, v2} = PromptOnSDK.prompt("support_reply", contract: 2)
   """
 
   alias PromptOnSDK.PromptDocument
@@ -80,18 +92,27 @@ defmodule PromptOnSDK.Test do
   @doc """
   Builds a minimal schema v1 prompt document entry for one Prompt and merges it into the current
   test document (creating one if there is none). One Deployment pin → one PromptVersion/Model.
-  Calling it again for the same prompt replaces that prompt's default pin.
+  Calling it again for the same prompt and contract replaces that contract's default pin and
+  leaves the other contracts alone.
   """
   @spec stub(String.t() | atom(), map() | keyword()) :: :ok
   def stub(prompt_key, spec) do
     key = to_string(prompt_key)
     spec = Map.new(spec)
     kind = Map.get(spec, :kind, :chat)
+
+    contract = stub_contract(spec)
+
     model = Map.get(spec, :model) || raise ArgumentError, "stub/2 requires :model"
     provider = to_string(Map.get(spec, :provider, :openrouter))
     model_key = "#{provider}:#{model}"
 
-    prompt_version = stub_prompt_version(key, kind, spec)
+    # Versions are keyed `<prompt>@<number>`, so each contract needs its own number.
+    prompt_version =
+      case stub_prompt_version(key, kind, spec) do
+        nil -> nil
+        version -> %{version | "number" => contract}
+      end
 
     document = %{
       "schema_version" => 1,
@@ -99,10 +120,11 @@ defmodule PromptOnSDK.Test do
       "prompts" => %{key => stub_prompt(kind, spec)},
       "deployments" =>
         if(prompt_version,
-          do: %{key => stub_deployment(key, model, spec)},
+          do: %{key => stub_deployment(contract, model, spec)},
           else: %{}
         ),
-      "prompt_versions" => if(prompt_version, do: %{"#{key}@1" => prompt_version}, else: %{}),
+      "prompt_versions" =>
+        if(prompt_version, do: %{"#{key}@#{contract}" => prompt_version}, else: %{}),
       "models" => %{model_key => stub_model(provider, model, spec)}
     }
 
@@ -114,23 +136,27 @@ defmodule PromptOnSDK.Test do
         _ -> %PromptDocument{environment: Map.get(spec, :environment)}
       end
 
-    merged = %PromptDocument{
-      base
-      | prompts: Map.merge(base.prompts, uc_data.prompts),
-        deployments: Map.merge(base.deployments, uc_data.deployments),
-        prompt_versions: Map.merge(base.prompt_versions, uc_data.prompt_versions),
-        models: Map.merge(base.models, uc_data.models)
-    }
+    put_prompt_document(merge_stub(base, uc_data, key, contract), [])
+  end
 
-    merged = %PromptDocument{
-      merged
-      | prompts:
-          Map.new(merged.prompts, fn {k, uc} ->
-            {k, %{uc | deployment: Map.get(merged.deployments, k)}}
-          end)
-    }
+  defp stub_contract(spec) do
+    case Map.get(spec, :contract, 1) do
+      contract when is_integer(contract) and contract > 0 -> contract
+      other -> raise ArgumentError, "stub/2 :contract must be positive, got #{inspect(other)}"
+    end
+  end
 
-    put_prompt_document(merged, [])
+  defp merge_stub(%PromptDocument{} = base, stubbed, key, contract) do
+    if PromptDocument.deployment(stubbed, key, contract) do
+      PromptDocument.merge(base, stubbed, key, contract)
+    else
+      # No deployment (embedding): only the metadata and model are added.
+      %PromptDocument{
+        base
+        | prompts: Map.merge(stubbed.prompts, base.prompts),
+          models: Map.merge(base.models, stubbed.models)
+      }
+    end
   end
 
   defp stub_prompt_version(_key, :embedding, _spec), do: nil
@@ -175,12 +201,13 @@ defmodule PromptOnSDK.Test do
     }
   end
 
-  defp stub_deployment(_key, model, spec) do
+  defp stub_deployment(contract, model, spec) do
     %{
-      "revision" => "v2026.09.30-1",
+      "revision" => "v2026.09.30-#{contract}",
+      "contract" => contract,
       "provider" => to_string(Map.get(spec, :provider, :openrouter)),
       "model" => model,
-      "prompt_version" => 1,
+      "prompt_version" => contract,
       "api" => Map.get(spec, :api),
       "request_path" => Map.get(spec, :request_path),
       "params" => Map.get(spec, :params, %{}),

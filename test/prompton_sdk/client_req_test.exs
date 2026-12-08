@@ -24,6 +24,23 @@ defmodule PromptOnSDK.Client.ReqTest do
 
   defp header(req, name), do: Req.Request.get_header(req, name)
 
+  test "fetch_prompt sends the requested contract; the prompt list sends none" do
+    test_pid = self()
+
+    config =
+      config(fn req ->
+        send(test_pid, {:query, URI.decode_query(req.url.query)})
+        {req, Req.Response.new(status: 304)}
+      end)
+
+    Client.fetch_prompt(config, "support_reply", nil, contract: 2)
+    assert_received {:query, %{"environment" => "production", "contract" => "2"}}
+
+    Client.fetch_prompts(config, nil, [])
+    assert_received {:query, query}
+    refute Map.has_key?(query, "contract")
+  end
+
   test "fetch_prompt sends Bearer + If-None-Match to the key endpoint and disables retry overrides" do
     test_pid = self()
 
@@ -53,7 +70,7 @@ defmodule PromptOnSDK.Client.ReqTest do
     assert_received {:req, req}
     # The environment is set by the query, not by the key (2026-09-01)
     assert URI.to_string(req.url) ==
-             "https://prompton.test/api/v1/prompts/diary%2Fgeneration?environment=production"
+             "https://prompton.test/api/v1/prompts/diary%2Fgeneration?environment=production&contract=1"
 
     assert req.method == :get
     assert header(req, "authorization") == ["Bearer ptn_production_secret"]

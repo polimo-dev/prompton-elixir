@@ -3,7 +3,7 @@ defmodule PromptOnSDK.Prompt do
   A deployed PromptOn prompt ready for an application call.
 
   Fetch one with `PromptOnSDK.prompt/2`, render it with `messages/2` or `text/2`, then wrap the
-  provider call with `track/3`.
+  provider call with `track/3`. `contract` is the application contract it was resolved for.
   """
 
   alias PromptOnSDK.{Generation, ProviderRequest, Resolution, Template}
@@ -19,6 +19,7 @@ defmodule PromptOnSDK.Prompt do
 
   @type t :: %__MODULE__{
           key: String.t(),
+          contract: pos_integer(),
           kind: :chat | :decision | :text | :embedding,
           model: String.t() | nil,
           model_id: String.t() | nil,
@@ -44,6 +45,7 @@ defmodule PromptOnSDK.Prompt do
         }
 
   defstruct key: nil,
+            contract: 1,
             kind: nil,
             model: nil,
             model_id: nil,
@@ -72,6 +74,7 @@ defmodule PromptOnSDK.Prompt do
   def from_resolution(%Resolution{} = r, template_names \\ []) do
     %__MODULE__{
       key: r.prompt_key,
+      contract: r.contract,
       kind: r.kind,
       model: r.model,
       model_id: r.model_id,
@@ -212,6 +215,7 @@ defmodule PromptOnSDK.Prompt do
   def to_resolution(%__MODULE__{} = prompt) do
     %Resolution{
       prompt_key: prompt.key,
+      contract: prompt.contract,
       kind: prompt.kind,
       template: prompt.template,
       deployment_id: prompt.deployment.id,
@@ -251,7 +255,7 @@ defmodule PromptOnSDK.Prompt do
     else
       prepared =
         Process.get(@prepared_key, %{})
-        |> Map.put(prompt.key, input)
+        |> Map.put(state_key(prompt), input)
 
       Process.put(@prepared_key, prepared)
     end
@@ -266,7 +270,7 @@ defmodule PromptOnSDK.Prompt do
   defp clear_prepared_input(%__MODULE__{} = prompt) do
     prepared =
       Process.get(@prepared_key, %{})
-      |> Map.delete(prompt.key)
+      |> Map.delete(state_key(prompt))
 
     if map_size(prepared) == 0 do
       Process.delete(@prepared_key)
@@ -279,7 +283,7 @@ defmodule PromptOnSDK.Prompt do
 
   defp pop_prepared_input(%__MODULE__{} = prompt) do
     prepared = Process.get(@prepared_key, %{})
-    {input, prepared} = Map.pop(prepared, prompt.key)
+    {input, prepared} = Map.pop(prepared, state_key(prompt))
 
     if map_size(prepared) == 0 do
       Process.delete(@prepared_key)
@@ -322,9 +326,12 @@ defmodule PromptOnSDK.Prompt do
         {:ok, prompt}
 
       template ->
-        PromptOnSDK.prompt(prompt.key, template: template)
+        PromptOnSDK.prompt(prompt.key, template: template, contract: prompt.contract)
     end
   end
+
+  # Process-local one-shot state must not leak between contracts of one prompt.
+  defp state_key(%__MODULE__{} = prompt), do: {prompt.key, prompt.contract}
 
   defp remember_prompt_selection(prompt, opts, result) do
     case {prompt_opt(opts), result} do
@@ -342,7 +349,7 @@ defmodule PromptOnSDK.Prompt do
   defp put_prompt_selection(%__MODULE__{} = prompt) do
     selections =
       Process.get(@selection_key, %{})
-      |> Map.put(prompt.key, prompt.template)
+      |> Map.put(state_key(prompt), prompt.template)
 
     Process.put(@selection_key, selections)
     :ok
@@ -351,7 +358,7 @@ defmodule PromptOnSDK.Prompt do
   defp clear_prompt_selection(%__MODULE__{} = prompt) do
     selections =
       Process.get(@selection_key, %{})
-      |> Map.delete(prompt.key)
+      |> Map.delete(state_key(prompt))
 
     if map_size(selections) == 0 do
       Process.delete(@selection_key)
@@ -364,7 +371,7 @@ defmodule PromptOnSDK.Prompt do
 
   defp pop_prompt_selection(%__MODULE__{} = prompt) do
     selections = Process.get(@selection_key, %{})
-    {prompt, selections} = Map.pop(selections, prompt.key)
+    {prompt, selections} = Map.pop(selections, state_key(prompt))
 
     if map_size(selections) == 0 do
       Process.delete(@selection_key)

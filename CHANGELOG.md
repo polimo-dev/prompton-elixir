@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.0 — 2026-12-09
+
+- Application contracts: `PromptOnSDK.prompt/2`, `template_names/2` and `refresh_prompt_document/2`
+  accept `contract:` (default `1`; invalid values return `{:error, :invalid_contract}`).
+  `%Prompt{}` carries `contract`.
+- Fetch `GET /prompts/:key?environment=…&contract=N`. Freshness, attempt gate, in-flight sharing,
+  ETag and disk cache are per `{prompt key, contract}`, and a response for another contract is
+  rejected.
+- Prompt documents read `deployment.contract` (1 when omitted) and the `contracts` map.
+- `mix prompton.export` writes every listed contract into the bundle.
+- `PromptOnSDK.Test.stub/2` accepts `contract:`.
+- Breaking: a custom `PromptOnSDK.Client` must request `opts[:contract]`; disk cache sidecars are
+  keyed `<key>@c<contract>` (bare keys are still read as contract 1); older SDK versions do not
+  understand the new sidecar keys.
+
 ## 0.8.0
 
 - Reset prompt document decoding to schema v1 only. Runtime prompt detail responses and exported bundles now use readable resource references: deployments carry `provider`, `model`, and `prompt_version`; prompt versions are keyed as `<prompt>@<number>`; models are keyed as `<provider>:<model>`.

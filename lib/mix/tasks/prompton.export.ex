@@ -2,12 +2,15 @@ defmodule Mix.Tasks.Prompton.Export do
   @shortdoc "Exports PromptOn prompt details into a schema v1 bundle file"
 
   @moduledoc """
-  Fetches the lightweight `GET /prompts` index, fetches each `GET /prompts/:key` detail, assembles
-  a schema v1 bundle file, and writes a `<out>.meta.json` sidecar. This is the last-resort fallback
+  Fetches the lightweight `GET /prompts` index, fetches each `GET /prompts/:key?contract=N` detail,
+  assembles a schema v1 bundle file, and writes a `<out>.meta.json` sidecar. This is the last-resort fallback
   of §7.3. CI runs it on every build and commits the result to the repo:
   "even if PromptOn disappears, the app keeps running on the Release from the last export".
 
       mix prompton.export [--out priv/prompton/prompts.production.json] [--base-url URL] [--api-key KEY]
+
+  The bundle holds every listed `{key, contract}` under `contracts`; `prompts` and `deployments`
+  repeat the lowest contract of each key (contract 1 when it is live).
 
   Configuration precedence: flags, then the `PTN_BASE_URL` / `PTN_API_KEY` environment variables,
   then `config :prompton_sdk`.
@@ -91,8 +94,8 @@ defmodule Mix.Tasks.Prompton.Export do
     e -> {:error, {:client_exception, e}}
   end
 
-  defp fetch_detail(config, key) do
-    config.client.fetch_prompt(config, key, nil, receive_timeout: 15_000)
+  defp fetch_detail(config, key, contract) do
+    config.client.fetch_prompt(config, key, nil, receive_timeout: 15_000, contract: contract)
   rescue
     e -> {:error, {:client_exception, e}}
   end
@@ -142,6 +145,7 @@ defmodule Mix.Tasks.Prompton.Export do
        "environment" => Map.fetch!(list, "environment"),
        "prompts" => %{},
        "deployments" => %{},
+       "contracts" => %{},
        "prompt_versions" => %{},
        "models" => %{}
      }}
@@ -149,42 +153,52 @@ defmodule Mix.Tasks.Prompton.Export do
 
   defp normalize_list_items(prompts) do
     Enum.reduce_while(prompts, {:ok, %{}}, fn item, {:ok, acc} ->
-      key = is_map(item) && item["key"]
-      kind = is_map(item) && item["kind"]
+      case normalize_list_item(item) do
+        {:ok, ref, _kind} when is_map_key(acc, ref) ->
+          {:halt, {:error, {:invalid_prompt_list, {:duplicate_contract, ref}}}}
 
-      cond do
-        not is_binary(key) or key == "" ->
-          {:halt, {:error, {:invalid_prompt_list, {:invalid_key, item}}}}
+        {:ok, ref, kind} ->
+          {:cont, {:ok, Map.put(acc, ref, kind)}}
 
-        Map.has_key?(acc, key) ->
-          {:halt, {:error, {:invalid_prompt_list, {:duplicate_key, key}}}}
-
-        true ->
-          {:cont, {:ok, Map.put(acc, key, kind)}}
+        {:error, reason} ->
+          {:halt, {:error, {:invalid_prompt_list, reason}}}
       end
     end)
     |> case do
-      {:ok, map} -> {:ok, Enum.sort_by(map, fn {key, _kind} -> key end)}
+      {:ok, map} -> {:ok, Enum.sort_by(map, &elem(&1, 0))}
       other -> other
     end
   end
 
+  defp normalize_list_item(%{"key" => key} = item) when is_binary(key) and key != "" do
+    case Map.get(item, "contract", 1) do
+      contract when is_integer(contract) and contract > 0 ->
+        {:ok, {key, contract}, item["kind"]}
+
+      _ ->
+        {:error, {:invalid_contract, item}}
+    end
+  end
+
+  defp normalize_list_item(item), do: {:error, {:invalid_key, item}}
+
+  # Items arrive sorted by `{key, contract}`.
   defp fetch_details(config, bundle, items) do
-    Enum.reduce_while(items, {:ok, bundle}, fn {key, kind}, {:ok, acc} ->
-      case fetch_one_detail(config, key, kind, acc) do
+    Enum.reduce_while(items, {:ok, bundle}, fn {ref, kind}, {:ok, acc} ->
+      case fetch_one_detail(config, ref, kind, acc) do
         {:ok, acc} -> {:cont, {:ok, acc}}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)
   end
 
-  defp fetch_one_detail(config, key, list_kind, acc) do
-    with {:ok, %{status: 200} = resp} <- fetch_detail(config, key),
+  defp fetch_one_detail(config, {key, contract} = ref, list_kind, acc) do
+    with {:ok, %{status: 200} = resp} <- fetch_detail(config, key, contract),
          body = to_bytes(resp.body),
          {:ok, raw} <- decode_body(body),
          {:ok, data, _warnings} <- PromptDocument.decode(raw),
-         :ok <- validate_detail(config, acc, key, list_kind, data) do
-      detail_to_bundle(acc, key, raw)
+         :ok <- validate_detail(config, acc, ref, list_kind, data) do
+      detail_to_bundle(acc, ref, raw)
     else
       {:ok, %{status: status} = resp} ->
         {:error, {:detail_http, key, status, Map.get(resp, :body)}}
@@ -194,7 +208,7 @@ defmodule Mix.Tasks.Prompton.Export do
     end
   end
 
-  defp validate_detail(config, bundle, key, list_kind, data) do
+  defp validate_detail(config, bundle, {key, contract}, list_kind, data) do
     with :ok <-
            require_equal(
              data.project,
@@ -217,6 +231,12 @@ defmodule Mix.Tasks.Prompton.Export do
          prompt = data.prompts[key],
          :ok <-
            require_equal(
+             prompt.deployment && prompt.deployment.contract,
+             contract,
+             {:contract_mismatch, key, contract}
+           ),
+         :ok <-
+           require_equal(
              Atom.to_string(prompt.kind),
              list_kind,
              {:kind_mismatch, key, prompt.kind, list_kind}
@@ -228,22 +248,35 @@ defmodule Mix.Tasks.Prompton.Export do
     end
   end
 
-  defp detail_to_bundle(bundle, key, raw) do
+  defp detail_to_bundle(bundle, {key, contract}, raw) do
     with {:ok, prompt} <- fetch_detail_object(raw, "prompt"),
          {:ok, deployment} <- fetch_detail_object(raw, "deployment"),
          {:ok, prompt_version} <- fetch_detail_object(raw, "prompt_version"),
          {:ok, model} <- fetch_detail_object(raw, "model") do
       prompt = Map.delete(prompt, "key")
+      deployment = Map.put(deployment, "contract", contract)
       prompt_version_key = "#{key}@#{prompt_version["number"]}"
       model_key = "#{model["provider"]}:#{model["model"]}"
 
-      with {:ok, bundle} <- merge_resource(bundle, "prompts", %{key => prompt}),
-           {:ok, bundle} <- merge_resource(bundle, "deployments", %{key => deployment}),
-           {:ok, bundle} <-
+      bundle =
+        bundle
+        |> put_contract(key, contract, %{"prompt" => prompt, "deployment" => deployment})
+        # The lowest contract comes first and stays as the single view of the key.
+        |> Map.update!("prompts", &Map.put_new(&1, key, prompt))
+        |> Map.update!("deployments", &Map.put_new(&1, key, deployment))
+
+      with {:ok, bundle} <-
              merge_resource(bundle, "prompt_versions", %{prompt_version_key => prompt_version}) do
         merge_resource(bundle, "models", %{model_key => model})
       end
     end
+  end
+
+  defp put_contract(bundle, key, contract, entry) do
+    Map.update!(bundle, "contracts", fn contracts ->
+      by_contract = %{Integer.to_string(contract) => entry}
+      Map.update(contracts, key, by_contract, &Map.merge(&1, by_contract))
+    end)
   end
 
   defp fetch_detail_object(raw, key) do

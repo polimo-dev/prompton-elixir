@@ -6,6 +6,16 @@ defmodule PromptOnSDK.PromptDocument do
   aggregate those details into keyed maps. The lightweight `GET /prompts` discovery list is not a
   loadable configuration.
 
+  ## Application contracts
+
+  One prompt key can have several live deployments, one per application contract. `contracts` holds
+  every one of them as `contracts[key][contract]` (the contract's own prompt metadata with its
+  `deployment` attached). `prompts[key]` and `deployments[key]` are the single view of the key: its
+  lowest contract, which is contract 1 whenever contract 1 is present. Use `prompt/3` and
+  `deployment/3` to read a specific contract; they never substitute one contract for another.
+
+  A deployment without a `"contract"` field is contract 1.
+
   Atom-keyed maps are accepted for hand-written tests, but server responses and bundle files are
   expected to be JSON/string-keyed maps.
   """
@@ -25,7 +35,7 @@ defmodule PromptOnSDK.PromptDocument do
   @known_value_atom_lookup Map.new(@known_values, &{&1, String.to_atom(&1)})
 
   @atom_keys ~w(
-    api capabilities content context_length decision default_params deployments description display_name encrypt
+    api capabilities content context_length contract contracts decision default_params deployments description display_name encrypt
     encrypt? engine environment example id variables kind max_bytes messages metadata mode
     model model_id models name number output_examples output_schema parallel_tool_calls params payload_policy
     pricing project prompt prompt_template_id prompt_version template_pins prompt_versions provider provider_options required
@@ -39,6 +49,7 @@ defmodule PromptOnSDK.PromptDocument do
   @type deployment :: %{
           id: String.t() | nil,
           prompt_key: String.t(),
+          contract: pos_integer(),
           revision: String.t() | nil,
           model_id: String.t() | nil,
           api: :chat_completions | :decisions | nil,
@@ -89,6 +100,7 @@ defmodule PromptOnSDK.PromptDocument do
           environment: String.t() | nil,
           prompts: %{String.t() => prompt()},
           deployments: %{String.t() => deployment()},
+          contracts: %{String.t() => %{pos_integer() => prompt()}},
           prompt_versions: %{String.t() => prompt_version()},
           models: %{String.t() => model()}
         }
@@ -98,6 +110,7 @@ defmodule PromptOnSDK.PromptDocument do
             environment: nil,
             prompts: %{},
             deployments: %{},
+            contracts: %{},
             prompt_versions: %{},
             models: %{}
 
@@ -126,6 +139,7 @@ defmodule PromptOnSDK.PromptDocument do
          :ok <- validate_schema1_references(map) do
       {prompts, warnings} = decode_prompts(prompts_raw, warnings)
       {deployments, warnings} = decode_deployments(get(map, "deployments"), warnings)
+      {explicit, warnings} = decode_contracts(get(map, "contracts"), warnings)
 
       {prompt_versions, warnings} =
         decode_by_id(
@@ -142,23 +156,105 @@ defmodule PromptOnSDK.PromptDocument do
         environment: to_str(get(map, "environment")),
         prompts: attach_deployments(prompts, deployments),
         deployments: deployments,
+        contracts: collect_contracts(prompts, deployments, explicit),
         prompt_versions: prompt_versions,
         models: models
       }
 
-      {:ok, data, Enum.reverse(warnings)}
+      {:ok, put_single_views(data), warnings |> Enum.reverse() |> Enum.uniq()}
     end
   end
 
   def decode(_), do: {:error, {:invalid_prompt_document, "prompt document must be a map"}}
 
-  @doc "The Deployment for a prompt key. `nil` when there is none."
-  @spec deployment(t(), String.t() | atom()) :: deployment() | nil
-  def deployment(%__MODULE__{} = data, prompt_key) when is_atom(prompt_key),
-    do: deployment(data, Atom.to_string(prompt_key))
+  @doc """
+  The prompt metadata of one contract, with that contract's `deployment` attached.
 
-  def deployment(%__MODULE__{} = data, prompt_key),
-    do: Map.get(data.deployments, prompt_key)
+  `nil` when the document does not know the prompt key. A known key without a live deployment of
+  `contract` is returned with `deployment: nil`.
+  """
+  @spec prompt(t(), String.t() | atom(), pos_integer()) :: prompt() | nil
+  def prompt(data, prompt_key, contract \\ 1)
+
+  def prompt(%__MODULE__{} = data, prompt_key, contract) when is_atom(prompt_key),
+    do: prompt(data, Atom.to_string(prompt_key), contract)
+
+  def prompt(%__MODULE__{} = data, prompt_key, contract) do
+    case data.contracts do
+      %{^prompt_key => %{^contract => entry}} -> entry
+      _ -> single_view_prompt(Map.get(data.prompts, prompt_key), contract)
+    end
+  end
+
+  @doc "The Deployment of one contract of a prompt key. `nil` when there is none."
+  @spec deployment(t(), String.t() | atom(), pos_integer()) :: deployment() | nil
+  def deployment(%__MODULE__{} = data, prompt_key, contract \\ 1) do
+    case prompt(data, prompt_key, contract) do
+      %{deployment: deployment} -> deployment
+      nil -> nil
+    end
+  end
+
+  @doc "Every `{prompt_key, contract}` that has a deployment in this document, sorted."
+  @spec contract_refs(t()) :: [{String.t(), pos_integer()}]
+  def contract_refs(%__MODULE__{} = data) do
+    refs =
+      for {key, by_contract} <- data.contracts, {contract, _entry} <- by_contract do
+        {key, contract}
+      end
+
+    Enum.sort(refs)
+  end
+
+  @doc false
+  # Copies one `{key, contract}` of `data` (which must have it) into `base`, leaving every other
+  # contract and prompt of `base` as it is.
+  @spec merge(t(), t(), String.t(), pos_integer()) :: t()
+  def merge(%__MODULE__{} = base, %__MODULE__{} = data, key, contract) do
+    %{deployment: %{}} = entry = prompt(data, key, contract)
+    by_contract = base.contracts |> Map.get(key, %{}) |> Map.put(contract, entry)
+
+    %__MODULE__{
+      base
+      | schema_version: data.schema_version,
+        project: data.project || base.project,
+        environment: data.environment || base.environment,
+        contracts: Map.put(base.contracts, key, by_contract),
+        prompt_versions: Map.merge(base.prompt_versions, data.prompt_versions),
+        models: Map.merge(base.models, data.models)
+    }
+    |> put_single_views()
+  end
+
+  defp single_view_prompt(%{deployment: %{} = deployment} = prompt, contract) do
+    if Map.get(deployment, :contract, 1) == contract,
+      do: prompt,
+      else: %{prompt | deployment: nil}
+  end
+
+  defp single_view_prompt(prompt, _contract), do: prompt
+
+  # `prompts[key]` / `deployments[key]` follow the lowest contract of the key.
+  defp put_single_views(%__MODULE__{} = data) do
+    Enum.reduce(data.contracts, data, fn {key, by_contract}, %__MODULE__{} = acc ->
+      {_contract, entry} = Enum.min_by(by_contract, &elem(&1, 0))
+
+      %__MODULE__{
+        acc
+        | prompts: Map.put(acc.prompts, key, entry),
+          deployments: Map.put(acc.deployments, key, entry.deployment)
+      }
+    end)
+  end
+
+  defp collect_contracts(prompts, deployments, explicit) do
+    from_single_views =
+      for {key, deployment} <- deployments, prompt = prompts[key], into: %{} do
+        {key, %{deployment.contract => %{prompt | deployment: deployment}}}
+      end
+
+    Map.merge(from_single_views, explicit, fn _key, left, right -> Map.merge(left, right) end)
+  end
 
   # ---------------------------------------------------------------------------
   # top level
@@ -331,7 +427,7 @@ defmodule PromptOnSDK.PromptDocument do
   end
 
   defp reject_schema1_mixed_shape(map) do
-    Enum.find_value(~w(prompts deployments prompt_versions models), :ok, fn key ->
+    Enum.find_value(~w(prompts deployments contracts prompt_versions models), :ok, fn key ->
       if has_key?(map, key) do
         {:error,
          {:invalid_prompt_document, "schema 1 single prompt document must not include #{key}"}}
@@ -396,8 +492,77 @@ defmodule PromptOnSDK.PromptDocument do
          {:ok, prompt_versions} <- required_collection_map(map, "prompt_versions"),
          {:ok, models} <- required_collection_map(map, "models"),
          :ok <- validate_schema1_prompt_versions(prompt_versions),
-         :ok <- validate_schema1_models(models) do
-      validate_schema1_deployments(deployments, prompt_versions, models)
+         :ok <- validate_schema1_models(models),
+         :ok <- validate_schema1_deployments(deployments, prompt_versions, models) do
+      validate_schema1_contracts(map, prompt_versions, models)
+    end
+  end
+
+  # `contracts` is optional; documents without it carry contract data on `deployments` only.
+  defp validate_schema1_contracts(map, prompt_versions, models) do
+    if has_key?(map, "contracts"),
+      do: validate_schema1_contracts_map(map, prompt_versions, models),
+      else: :ok
+  end
+
+  defp validate_schema1_contracts_map(map, prompt_versions, models) do
+    with {:ok, contracts} <- required_collection_map(map, "contracts") do
+      validate_each(contracts, fn key, by_contract ->
+        validate_schema1_prompt_contracts(key, by_contract, prompt_versions, models)
+      end)
+    end
+  end
+
+  defp validate_schema1_prompt_contracts(key, by_contract, prompt_versions, models)
+       when is_map(by_contract) do
+    Enum.find_value(by_contract, :ok, fn {contract, entry} ->
+      case validate_schema1_contract(key, contract, entry, prompt_versions, models) do
+        :ok -> false
+        error -> error
+      end
+    end)
+  end
+
+  defp validate_schema1_prompt_contracts(key, _by_contract, _prompt_versions, _models),
+    do: {:error, "contracts.#{key} must be an object"}
+
+  defp validate_schema1_contract(key, raw_contract, entry, prompt_versions, models) do
+    label = "contracts.#{key}.#{raw_contract}"
+
+    with {:ok, contract} <- contract_number(raw_contract, label),
+         :ok <- require_map(entry, label),
+         :ok <- require_map(get(entry, "prompt"), "#{label}.prompt"),
+         deployment = get(entry, "deployment"),
+         :ok <- require_map(deployment, "#{label}.deployment"),
+         :ok <- validate_schema1_deployment(key, deployment, prompt_versions, models) do
+      if get(deployment, "contract") in [nil, contract],
+        do: :ok,
+        else: {:error, "#{label}.deployment.contract must be #{contract}"}
+    end
+  end
+
+  # JSON object keys are strings; hand-written maps may use integers.
+  defp contract_number(value, _label) when is_integer(value) and value > 0, do: {:ok, value}
+
+  defp contract_number(value, label) do
+    with true <- is_binary(value),
+         {number, ""} when number > 0 <- Integer.parse(value),
+         true <- Integer.to_string(number) == value do
+      {:ok, number}
+    else
+      _ -> {:error, "#{label}: contract must be a positive integer"}
+    end
+  end
+
+  defp validate_contract_field(raw, label) do
+    case get(raw, "contract") do
+      contract when is_integer(contract) and contract > 0 ->
+        :ok
+
+      contract ->
+        if is_nil(contract) and not has_key?(raw, "contract"),
+          do: :ok,
+          else: {:error, "#{label}.contract must be a positive integer"}
     end
   end
 
@@ -449,6 +614,7 @@ defmodule PromptOnSDK.PromptDocument do
 
   defp validate_schema1_deployment(key, raw, prompt_versions, models) do
     with :ok <- require_map(raw, "deployments.#{key}"),
+         :ok <- validate_contract_field(raw, "deployments.#{key}"),
          {:ok, number} <-
            strict_positive_integer(
              get(raw, "prompt_version"),
@@ -533,6 +699,31 @@ defmodule PromptOnSDK.PromptDocument do
   defp decode_deployments(other, warnings),
     do: {%{}, [{:invalid_deployments, other} | warnings]}
 
+  # Shapes are already validated by `validate_schema1_contracts/3`.
+  defp decode_contracts(nil, warnings), do: {%{}, warnings}
+
+  defp decode_contracts(contracts, warnings) do
+    Enum.reduce(contracts, {%{}, warnings}, fn {key, by_contract}, {acc, warnings} ->
+      key = to_str(key)
+
+      case decode_prompt_contracts(key, by_contract, warnings) do
+        {decoded, warnings} when map_size(decoded) == 0 -> {acc, warnings}
+        {decoded, warnings} -> {Map.put(acc, key, decoded), warnings}
+      end
+    end)
+  end
+
+  defp decode_prompt_contracts(key, by_contract, warnings) do
+    Enum.reduce(by_contract, {%{}, warnings}, fn {raw_contract, entry}, {acc, warnings} ->
+      {:ok, contract} = contract_number(raw_contract, key)
+      {prompt, warnings} = decode_prompt(key, get(entry, "prompt"), warnings)
+      {deployment, warnings} = decode_deployment(key, get(entry, "deployment"), warnings)
+      deployment = %{deployment | contract: contract}
+
+      {Map.put(acc, contract, %{prompt | deployment: deployment}), warnings}
+    end)
+  end
+
   defp decode_deployment(key, raw, warnings) do
     {pins, warnings} = decode_prompt_pins(raw, key, warnings)
 
@@ -544,6 +735,7 @@ defmodule PromptOnSDK.PromptDocument do
     {%{
        id: nil,
        prompt_key: key,
+       contract: get(raw, "contract") || 1,
        revision: to_revision(get(raw, "revision")),
        model_id: readable_model_key(raw),
        api: api,

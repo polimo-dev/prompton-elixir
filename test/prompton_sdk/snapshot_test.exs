@@ -230,9 +230,9 @@ defmodule PromptOnSDK.SnapshotTest do
     })
   end
 
-  defp age_key(key, by_ms) do
+  defp age_key(key, by_ms, contract \\ 1) do
     :sys.replace_state(Snapshot, fn state ->
-      %{state | cache: Map.update(state.cache, key, %{}, &age_entry(&1, by_ms))}
+      %{state | cache: Map.update!(state.cache, {key, contract}, &age_entry(&1, by_ms))}
     end)
   end
 
@@ -550,9 +550,9 @@ defmodule PromptOnSDK.SnapshotTest do
       assert_receive :fetch_started, 500
 
       :sys.replace_state(Snapshot, fn state ->
-        flight = Map.fetch!(state.inflight, "diary_generation")
+        flight = Map.fetch!(state.inflight, {"diary_generation", 1})
         flight = %{flight | deadline_ms: System.monotonic_time(:millisecond) - 1}
-        %{state | inflight: Map.put(state.inflight, "diary_generation", flight)}
+        %{state | inflight: Map.put(state.inflight, {"diary_generation", 1}, flight)}
       end)
 
       assert Task.await(task, 500) == {:error, :not_ready}
@@ -578,9 +578,9 @@ defmodule PromptOnSDK.SnapshotTest do
       assert_receive {:ready_to_return, fetch_pid}, 500
 
       :sys.replace_state(Snapshot, fn state ->
-        flight = Map.fetch!(state.inflight, "diary_generation")
+        flight = Map.fetch!(state.inflight, {"diary_generation", 1})
         flight = %{flight | deadline_ms: System.monotonic_time(:millisecond) + 200}
-        %{state | inflight: Map.put(state.inflight, "diary_generation", flight)}
+        %{state | inflight: Map.put(state.inflight, {"diary_generation", 1}, flight)}
       end)
 
       send(fetch_pid, :release_fetch)
@@ -755,7 +755,7 @@ defmodule PromptOnSDK.SnapshotTest do
         with {:ok, cached} <- File.read(path),
              true <- cached == body,
              meta when is_map(meta) <- Store.read_meta(path) do
-          get_in(meta, ["prompt_bodies", "diary_generation"]) == body and
+          get_in(meta, ["prompt_bodies", "diary_generation@c1"]) == body and
             not is_map(meta["prompt_documents"])
         else
           _ -> false
@@ -790,7 +790,7 @@ defmodule PromptOnSDK.SnapshotTest do
         with {:ok, cached} <- File.read(path),
              true <- cached == body,
              meta when is_map(meta) <- Store.read_meta(path) do
-          get_in(meta, ["prompt_bodies", "diary_generation"]) == body and
+          get_in(meta, ["prompt_bodies", "diary_generation@c1"]) == body and
             not is_map(meta["prompt_documents"])
         else
           _ -> false
@@ -827,7 +827,7 @@ defmodule PromptOnSDK.SnapshotTest do
       # The first write already creates both files; wait for the second raw prompt body too.
       wait_until(fn ->
         case Store.read_meta(path) do
-          %{"prompt_bodies" => %{"a" => body_a, "b" => body_b}} ->
+          %{"prompt_bodies" => %{"a@c1" => body_a, "b@c1" => body_b}} ->
             body_a =~ "provider/a-old" and body_b =~ "provider/b-new"
 
           _ ->
